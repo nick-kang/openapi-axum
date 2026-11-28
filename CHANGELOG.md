@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Validation uses `jsonschema` 0.63.
 - Docs site: a landing page, highlighted code in both themes, 16px article text, and plain previous/next links.
 
 ## 0.4.0
