@@ -229,12 +229,61 @@ pub(crate) fn essence(content_type: &str) -> String {
 }
 
 pub(crate) fn compile(root: &Value, schema: &Value) -> jsonschema::Validator {
-    let mut wrapper = json!({ "allOf": [schema] });
-    wrapper["components"] = root.get("components").cloned().unwrap_or(json!({}));
-    jsonschema::options()
-        .should_validate_formats(true)
-        .build(&wrapper)
-        .unwrap_or_else(|e| panic!("published schema is not valid JSON Schema: {e}"))
+    Compiler::new(root).compile(schema)
+}
+
+/// Where a document is registered for its schemas' `$ref`s to resolve against.
+const DOCUMENT_URI: &str = "json-schema:///openapi-axum/document";
+
+/// Compiles validators for the schemas of one document. The document is indexed once, and
+/// each validator compiles only what its `$ref`s reach, rather than every validator copying
+/// and indexing the document's `components`.
+pub(crate) struct Compiler<'a> {
+    registry: jsonschema::Registry<'a>,
+}
+
+impl<'a> Compiler<'a> {
+    pub(crate) fn new(root: &'a Value) -> Self {
+        let registry = jsonschema::Registry::new()
+            .add(DOCUMENT_URI, root)
+            .and_then(jsonschema::RegistryBuilder::prepare)
+            .unwrap_or_else(|e| panic!("published document is not valid JSON Schema: {e}"));
+        Self { registry }
+    }
+
+    pub(crate) fn compile(&self, schema: &Value) -> jsonschema::Validator {
+        jsonschema::options()
+            .should_validate_formats(true)
+            .with_registry(&self.registry)
+            .build(&json!({ "allOf": [in_document(schema)] }))
+            .unwrap_or_else(|e| panic!("published schema is not valid JSON Schema: {e}"))
+    }
+}
+
+/// `schema` with its document-relative `$ref`s (`#/components/...`) pointing into the
+/// registered document. Keywords whose values are instances, not schemas, stay as written.
+fn in_document(schema: &Value) -> Value {
+    match schema {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| {
+                    let value = match (key.as_str(), value) {
+                        ("$ref", Value::String(r)) if r.starts_with('#') => Value::String(format!("{DOCUMENT_URI}{r}")),
+                        ("const" | "enum" | "default" | "example" | "examples", _) => value.clone(),
+                        // Keyed by names, not keywords: a property may be called `default`.
+                        (
+                            "properties" | "patternProperties" | "dependentSchemas" | "$defs" | "definitions",
+                            Value::Object(named),
+                        ) => Value::Object(named.iter().map(|(name, s)| (name.clone(), in_document(s))).collect()),
+                        _ => in_document(value),
+                    };
+                    (key.clone(), value)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(in_document).collect()),
+        other => other.clone(),
+    }
 }
 
 /// `"/limit" + error` -> "query parameter `limit`: error".
@@ -282,13 +331,15 @@ impl SpecIndex {
 
     pub(crate) fn with_routes(openapi: &utoipa::openapi::OpenApi, routes: &[(u64, Method, String)]) -> Self {
         let root = serde_json::to_value(openapi).expect("OpenAPI serializes");
+        let compiler = Compiler::new(&root);
         let mut ops = HashMap::new();
         for (path, item) in root["paths"].as_object().into_iter().flatten() {
             for (m, op) in item.as_object().into_iter().flatten() {
                 let Ok(method) = m.to_uppercase().parse::<Method>() else { continue };
-                ops.insert((method, path.clone()), Self::operation(&root, op));
+                ops.insert((method, path.clone()), Self::operation(&compiler, &root, op));
             }
         }
+        drop(compiler);
         let routes = routes
             .iter()
             .map(|(id, m, p)| {
@@ -299,7 +350,7 @@ impl SpecIndex {
         Self { root, ops, routes }
     }
 
-    fn operation(root: &Value, op: &Value) -> OperationSpec {
+    fn operation(compiler: &Compiler<'_>, root: &Value, op: &Value) -> OperationSpec {
         let mut fields = Vec::new();
         let mut objects: [(Map<String, Value>, Vec<Value>); 2] = Default::default(); // [query, path]
         for p in op["parameters"].as_array().into_iter().flatten() {
@@ -321,7 +372,7 @@ impl SpecIndex {
         let [(qp, qr), (pp, pr)] = objects;
         let object = |properties: Map<String, Value>, required: Vec<Value>| {
             (!properties.is_empty())
-                .then(|| compile(root, &json!({ "type": "object", "properties": properties, "required": required })))
+                .then(|| compiler.compile(&json!({ "type": "object", "properties": properties, "required": required })))
         };
         let params = (!fields.is_empty()).then(|| Params { fields, query: object(qp, qr), path: object(pp, pr) });
         let bodies = resolve(root, &op["requestBody"])
@@ -331,7 +382,7 @@ impl SpecIndex {
             .flatten()
             .map(|(ct, media)| {
                 let schema = media.get("schema").cloned().unwrap_or(json!({}));
-                (essence(ct), BodySpec { validator: compile(root, &schema), schema })
+                (essence(ct), BodySpec { validator: compiler.compile(&schema), schema })
             })
             .collect();
         let mut responses = HashMap::new();
@@ -341,7 +392,7 @@ impl SpecIndex {
                 .as_object()
                 .into_iter()
                 .flatten()
-                .map(|(ct, media)| (ct.clone(), compile(root, media.get("schema").unwrap_or(&json!({})))))
+                .map(|(ct, media)| (ct.clone(), compiler.compile(media.get("schema").unwrap_or(&json!({})))))
                 .collect();
             let headers = r["headers"]
                 .as_object()
@@ -349,7 +400,7 @@ impl SpecIndex {
                 .flatten()
                 .map(|(name, h)| {
                     let schema = resolve(root, h)["schema"].clone();
-                    let validator = compile(root, &schema);
+                    let validator = compiler.compile(&schema);
                     (name.to_ascii_lowercase(), schema, validator)
                 })
                 .collect();
@@ -595,6 +646,28 @@ mod tests {
             .unwrap_err()
             .message;
         assert!(!bad_json.contains("secret"), "{bad_json}");
+    }
+
+    #[test]
+    fn schemas_resolve_refs_against_the_document_they_were_published_in() {
+        let root = json!({ "components": { "schemas": {
+            "Age": { "type": "integer" },
+            "Person": { "type": "object", "properties": { "age": { "$ref": "#/components/schemas/Age" } } },
+        } } });
+        let compiler = super::Compiler::new(&root);
+        // Property names that are also keywords still hold schemas; `default` itself holds a value.
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "default": { "$ref": "#/components/schemas/Age" },
+                "person": { "$ref": "#/components/schemas/Person" },
+            },
+            "default": { "$ref": "#/not/a/schema" },
+        });
+        let validator = compiler.compile(&schema);
+        assert!(validator.is_valid(&json!({ "default": 1, "person": { "age": 2 } })));
+        assert!(!validator.is_valid(&json!({ "default": "one" })));
+        assert!(!validator.is_valid(&json!({ "person": { "age": "two" } })), "refs inside components resolve too");
     }
 
     #[test]
